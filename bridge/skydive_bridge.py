@@ -10,13 +10,20 @@ GET  /health  -> dependency + display status
 GET  /screen  -> current screen as a JPEG data URL
 POST /action  -> perform one normalized action (click, type, key, ...)
 
-Only the standard library is imported at module load so that ``--health`` and
-``--self-test`` still work when optional dependencies are missing.
+Every endpoint requires the per-launch token in the ``X-Bridge-Token`` header.
+The bridge generates a new random token at each start (or uses ``--token`` /
+``BRIDGE_TOKEN``), writes it to a private file (mode 0600) for the OpenSkydive
+API server, and removes the file when it stops.
+
+Only the standard library is imported at module load so that ``--self-test``
+still works when optional dependencies are missing.
 
 Security notes
 --------------
-* Binds to 127.0.0.1 only. There is no authentication; any local process can
-  call it. Do not expose this port to a network.
+* Binds to 127.0.0.1 only. Use the API server proxy; do not expose this port
+  to a network.
+* Requests without a valid token get 401 and never reach screen capture or
+  input. Cross-origin browser requests are not allowed.
 * Request bodies are never logged. Response bodies are never logged.
 * Starts unlimited. Stop it with Ctrl+C when you are done.
 """
@@ -25,12 +32,16 @@ from __future__ import annotations
 
 import argparse
 import base64
+import hmac
+import http.client
 import io
 import json
 import math
 import os
-import platform
+import secrets
+import signal
 import sys
+import tempfile
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -40,6 +51,7 @@ from urllib.parse import urlparse
 VERSION = "1.0.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 8765
+DEFAULT_TOKEN_FILE = os.path.join(".openskydive", "bridge-token")
 
 MAX_BODY_BYTES = 256_000
 MAX_TEXT_CHARS = 10_000
@@ -528,6 +540,68 @@ def error_payload(code: str, message: str) -> Dict[str, Any]:
 
 
 # ---------------------------------------------------------------------------
+# Per-launch token (shared with the API server through env or a 0600 file)
+# ---------------------------------------------------------------------------
+
+
+def default_token_file() -> str:
+    """Path of the token file. ``BRIDGE_TOKEN_FILE`` overrides the default."""
+    configured = os.environ.get("BRIDGE_TOKEN_FILE", "").strip()
+    if configured:
+        return os.path.abspath(os.path.expanduser(configured))
+    return os.path.join(os.path.expanduser("~"), DEFAULT_TOKEN_FILE)
+
+
+def resolve_bridge_token(explicit: Optional[str] = None) -> str:
+    """Return the per-launch token from an argument/env, or make a new one."""
+    value = (explicit or os.environ.get("BRIDGE_TOKEN", "")).strip()
+    if value:
+        if len(value) < 16:
+            raise ActionError("BRIDGE_TOKEN must be at least 16 characters")
+        return value
+    return secrets.token_urlsafe(32)
+
+
+def write_token_file(path: str, token: str) -> None:
+    """Write the token so only the current user can read it (mode 0600)."""
+    directory = os.path.dirname(path) or "."
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(fd, token.encode("utf-8"))
+    finally:
+        os.close(fd)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def remove_token_file(path: str, token: str) -> bool:
+    """Remove the token file only if it still holds this launch's token."""
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            current = handle.read().strip()
+    except OSError:
+        return False
+    if current != token:
+        return False
+    try:
+        os.unlink(path)
+        return True
+    except OSError:
+        return False
+
+
+def token_matches(provided: Any, expected: Any) -> bool:
+    """Constant-time token comparison. Empty or missing tokens never match."""
+    if not isinstance(provided, str) or not isinstance(expected, str):
+        return False
+    if not provided or not expected:
+        return False
+    return hmac.compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+# ---------------------------------------------------------------------------
 # HTTP layer
 # ---------------------------------------------------------------------------
 
@@ -560,9 +634,6 @@ class BridgeHandler(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
-            self.send_header("Access-Control-Allow-Origin", "*")
-            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-            self.send_header("Access-Control-Allow-Headers", "Content-Type")
             self.send_header("X-Content-Type-Options", "nosniff")
             if extra_headers:
                 for key, value in extra_headers.items():
@@ -579,18 +650,39 @@ class BridgeHandler(BaseHTTPRequestHandler):
             return None
         return mods
 
+    # -- authentication ----------------------------------------------------
+
+    def _authorized(self) -> bool:
+        """Check X-Bridge-Token. Send 401 and return False when it is wrong."""
+        if token_matches(self.headers.get("X-Bridge-Token", ""), getattr(self.server, "token", "")):
+            return True
+        # Close the connection so an unread request body cannot be parsed as a
+        # new request on a keep-alive connection.
+        self.close_connection = True
+        self._send_json(
+            401,
+            error_payload(
+                "unauthorized",
+                "Missing or invalid X-Bridge-Token header. Start the API server so it can read the bridge token file, or set BRIDGE_TOKEN for both.",
+            ),
+            extra_headers={"Connection": "close"},
+        )
+        return False
+
     # -- verbs -------------------------------------------------------------
 
     def do_OPTIONS(self) -> None:  # noqa: N802
-        self.send_response(204)
-        self.send_header("Content-Length", "0")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header("Access-Control-Allow-Headers", "Content-Type")
-        self.end_headers()
+        # The API server calls the bridge from Node, so browsers never need CORS.
+        self._send_json(
+            405,
+            error_payload("method_not_allowed", "Cross-origin requests are not supported. Use the OpenSkydive server proxy."),
+        )
 
     def do_GET(self) -> None:  # noqa: N802
         path = urlparse(self.path).path.rstrip("/") or "/"
+
+        if not self._authorized():
+            return
 
         if path == "/health":
             self._send_json(200, health_payload())
@@ -613,6 +705,10 @@ class BridgeHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         path = urlparse(self.path).path.rstrip("/") or "/"
+
+        if not self._authorized():
+            return
+
         if path != "/action":
             self._send_json(404, error_payload("not_found", "unknown endpoint; use POST /action"))
             return
@@ -676,6 +772,16 @@ def _expect_action_error(action: Any) -> bool:
         return False
     except ActionError:
         return True
+
+
+def _http_request(port: int, method: str, path: str, headers: Dict[str, str], body: Optional[str] = None) -> Tuple[int, str]:
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
+    try:
+        connection.request(method, path, body=body, headers=headers)
+        response = connection.getresponse()
+        return response.status, response.read().decode("utf-8", "replace")
+    finally:
+        connection.close()
 
 
 def self_test() -> int:
@@ -750,6 +856,62 @@ def self_test() -> int:
     ):
         check("reject action %r" % (bad_action,), _expect_action_error(bad_action))
 
+    # Per-launch token helpers and HTTP auth.
+    generated = resolve_bridge_token()
+    check("generated token length", len(generated) >= 32)
+    check("generated token rotates", resolve_bridge_token() != generated)
+    check("explicit token kept", resolve_bridge_token("x" * 24) == "x" * 24)
+    short_rejected = False
+    try:
+        resolve_bridge_token("too-short")
+    except ActionError:
+        short_rejected = True
+    check("short explicit token rejected", short_rejected)
+    check("token matches", token_matches("abc123", "abc123"))
+    check("token mismatch", not token_matches("abc123", "abc124"))
+    check("empty token rejected", not token_matches("", ""))
+    check("missing token rejected", not token_matches(None, "abc123"))
+
+    with tempfile.TemporaryDirectory() as tmp:
+        token_path = os.path.join(tmp, "private", "bridge-token")
+        sample = "t" * 32
+        write_token_file(token_path, sample)
+        check("token file mode 0600", (os.stat(token_path).st_mode & 0o777) == 0o600)
+        with open(token_path, "r", encoding="utf-8") as handle:
+            check("token file contents", handle.read() == sample)
+
+        token_server = BridgeServer(("127.0.0.1", 0), BridgeHandler)
+        token_server.token = sample
+        thread = threading.Thread(
+            target=token_server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True
+        )
+        thread.start()
+        port = token_server.server_address[1]
+        try:
+            status, _body = _http_request(port, "GET", "/health", {})
+            check("http rejects missing token", status == 401)
+            status, _body = _http_request(port, "GET", "/health", {"X-Bridge-Token": "wrong-token"})
+            check("http rejects wrong token", status == 401)
+            status, _body = _http_request(
+                port,
+                "POST",
+                "/action",
+                {"Content-Type": "application/json"},
+                json.dumps({"type": "wait", "ms": 0}),
+            )
+            check("http rejects action without token", status == 401)
+            status, _body = _http_request(port, "GET", "/health", {"X-Bridge-Token": sample})
+            check("http accepts valid token", status in (200, 503))
+            status, _body = _http_request(port, "OPTIONS", "/action", {"Origin": "https://example.test"})
+            check("http rejects preflight", status == 405)
+        finally:
+            token_server.shutdown()
+            token_server.server_close()
+            thread.join(timeout=2)
+
+        check("token file kept for other token", not remove_token_file(token_path, "other-token"))
+        check("token file removed for owner", remove_token_file(token_path, sample) and not os.path.exists(token_path))
+
     if failures:
         sys.stderr.write("bridge self-test FAILED: %s\n" % ", ".join(failures))
         return 1
@@ -762,13 +924,21 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--self-test", action="store_true", help="run pure helper checks and exit")
     parser.add_argument("--host", default=os.environ.get("BRIDGE_HOST", DEFAULT_HOST))
     parser.add_argument("--port", type=int, default=int(os.environ.get("BRIDGE_PORT", str(DEFAULT_PORT))))
+    parser.add_argument("--token", default=None, help="shared token (default: BRIDGE_TOKEN env or a new random token for this launch)")
+    parser.add_argument("--token-file", default=default_token_file(), help="file that holds the token for the API server")
     args = parser.parse_args(argv)
 
     if args.self_test:
         return self_test()
 
     if args.host not in ("127.0.0.1", "localhost", "::1"):
-        sys.stderr.write("Refusing to bind to a non-local address. The bridge has no authentication.\n")
+        sys.stderr.write("Refusing to bind to a non-local address. The bridge needs a token and is for local use only.\n")
+        return 2
+
+    try:
+        token = resolve_bridge_token(args.token)
+    except ActionError as exc:
+        sys.stderr.write("%s\n" % exc)
         return 2
 
     bind_host = "127.0.0.1" if args.host in ("127.0.0.1", "localhost") else "::1"
@@ -777,8 +947,25 @@ def main(argv: Optional[List[str]] = None) -> int:
     except OSError as exc:
         sys.stderr.write("Could not start bridge on %s:%d: %s\n" % (bind_host, args.port, exc))
         return 1
+    server.token = token
 
-    sys.stderr.write("OpenSkydive bridge %s listening on http://%s:%d\n" % (VERSION, bind_host, args.port))
+    token_path = os.path.abspath(os.path.expanduser(args.token_file))
+    explicit_token = bool((args.token or os.environ.get("BRIDGE_TOKEN", "")).strip())
+    token_written = False
+    try:
+        write_token_file(token_path, token)
+        token_written = True
+    except OSError as exc:
+        if not explicit_token:
+            sys.stderr.write("Could not write bridge token file %s: %s\n" % (token_path, exc))
+            sys.stderr.write("Set BRIDGE_TOKEN_FILE to a writable path, or set BRIDGE_TOKEN for both the bridge and the server.\n")
+            server.server_close()
+            return 1
+        sys.stderr.write("WARNING: could not write token file %s: %s\n" % (token_path, exc))
+
+    sys.stderr.write("OpenSkydive bridge %s listening on http://%s:%d (token required)\n" % (VERSION, bind_host, args.port))
+    if token_written:
+        sys.stderr.write("Token file: %s (mode 0600)\n" % token_path)
     mods, problem = load_runtime()
     if problem:
         sys.stderr.write("WARNING: %s\n" % problem)
@@ -791,12 +978,22 @@ def main(argv: Optional[List[str]] = None) -> int:
     sys.stderr.write("Press Ctrl+C to stop. Local use only.\n")
     sys.stderr.flush()
 
+    def handle_stop(signum: int, frame: Any) -> None:
+        raise KeyboardInterrupt
+
+    try:
+        signal.signal(signal.SIGTERM, handle_stop)
+    except (ValueError, OSError):
+        pass
+
     try:
         server.serve_forever(poll_interval=0.25)
     except KeyboardInterrupt:
         pass
     finally:
         server.server_close()
+        if token_written:
+            remove_token_file(token_path, token)
     return 0
 
 

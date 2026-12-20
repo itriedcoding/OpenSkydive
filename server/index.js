@@ -2,6 +2,7 @@
 
 import express from 'express';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { localDemoPlanner } from './demoPlanner.js';
@@ -16,6 +17,26 @@ const DIST = path.join(ROOT, 'dist');
 export const VERSION = '1.0.0';
 const DEFAULT_BRIDGE_URL = 'http://127.0.0.1:8765';
 const BRIDGE_HELP = 'Start the bridge with: npm run bridge';
+const BRIDGE_TOKEN_HELP =
+  'The bridge rejected the per-launch token. Restart the bridge with: npm run bridge. If it already runs, restart the OpenSkydive server so it reads the new token.';
+
+/** Path of the token file the bridge writes (mode 0600). */
+export function bridgeTokenFile() {
+  const configured = (process.env.BRIDGE_TOKEN_FILE || '').trim();
+  if (configured) return path.resolve(configured.replace(/^~(?=$|[/\\])/, os.homedir()));
+  return path.join(os.homedir(), '.openskydive', 'bridge-token');
+}
+
+/** Read the per-launch bridge token from BRIDGE_TOKEN or the bridge's token file. */
+export function readBridgeToken() {
+  const fromEnv = (process.env.BRIDGE_TOKEN || '').trim();
+  if (fromEnv) return fromEnv;
+  try {
+    return fs.readFileSync(bridgeTokenFile(), 'utf8').trim();
+  } catch {
+    return '';
+  }
+}
 
 /** Minimal .env loader so `npm start` works without extra packages. Existing env vars win. */
 export function loadDotEnv(filePath = path.join(ROOT, '.env')) {
@@ -49,6 +70,7 @@ function bridgeBaseUrl() {
 /** Forward a request to the local Python desktop bridge and relay its JSON response. */
 async function proxyBridge(res, { method, endpoint, body, timeoutMs }) {
   const url = `${bridgeBaseUrl()}${endpoint}`;
+  const token = readBridgeToken();
   let response;
   let text = '';
   try {
@@ -57,6 +79,9 @@ async function proxyBridge(res, { method, endpoint, body, timeoutMs }) {
       headers: { Accept: 'application/json' },
       signal: AbortSignal.timeout(timeoutMs),
     };
+    if (token) {
+      init.headers['X-Bridge-Token'] = token;
+    }
     if (body !== undefined) {
       init.headers['Content-Type'] = 'application/json';
       init.body = JSON.stringify(body);
@@ -76,6 +101,15 @@ async function proxyBridge(res, { method, endpoint, body, timeoutMs }) {
     data = JSON.parse(text);
   } catch {
     data = null;
+  }
+
+  // A 401 from the bridge means the token is missing, stale, or from another launch.
+  if (response.status === 401) {
+    return res.status(503).json({
+      ok: false,
+      error: 'bridge_unauthorized',
+      message: BRIDGE_TOKEN_HELP,
+    });
   }
 
   if (data && typeof data === 'object' && !Array.isArray(data)) {
@@ -218,6 +252,8 @@ export function createApp() {
 const isMain = Boolean(process.argv[1]) && path.resolve(process.argv[1]) === __filename;
 if (isMain) {
   loadDotEnv();
+  // Also read optional user-level config, used by the macOS menu-bar app bundle.
+  loadDotEnv(path.join(os.homedir(), '.openskydive', '.env'));
   const app = createApp();
   const config = resolvePlannerConfig(process.env);
   const port = Number(process.env.PORT) || (process.argv.includes('--dev') ? 8787 : 3000);

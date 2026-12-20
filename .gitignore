@@ -11,3 +11,5 @@ __pycache__/
 .playwright/
 .agent-browser/
 screenshots/tmp/
+macos/build/
+macos/.build/
