@@ -1,0 +1,22 @@
+# OpenSkydive desktop bridge dependencies (Python 3.9+)
+# Install with:  python3 -m pip install -r bridge/requirements.txt
+mss>=9.0
+Pillow>=10.0
+pyautogui>=0.9.54
+pyperclip>=1.8.2
+
+# Platform notes
+# ---------------
+# macOS:
+#   Grant Screen Recording and Accessibility (Privacy & Security) to the
+#   terminal or Python app that runs the bridge. The first run may also ask
+#   for Input Monitoring. No extra packages are needed.
+#
+# Windows:
+#   Works out of the box with the packages above.
+#
+# Linux (X11):
+#   The bridge needs an X display (DISPLAY=:0) and these system packages:
+#     Debian/Ubuntu: sudo apt install python3-tk python3-xlib scrot xclip
+#     Fedora:        sudo dnf install python3-tkinter python3-xlib scrot xclip
+#   Wayland sessions may block synthetic input; log in with X11/Xorg instead.

@@ -1,0 +1,1 @@
+"""OpenSkydive local desktop bridge."""

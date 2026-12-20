@@ -1,0 +1,38 @@
+{
+  "name": "openskydive",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "An open source, voice- and text-controlled computer-use agent.",
+  "license": "MIT",
+  "scripts": {
+    "dev": "concurrently -k -n web,api -c cyan,green \"npm:dev:web\" \"npm:dev:api\"",
+    "dev:web": "vite --host 0.0.0.0 --port 3000",
+    "dev:api": "node --watch server/index.js --dev",
+    "build": "tsc --noEmit && vite build",
+    "start": "node server/index.js",
+    "bridge": "python3 bridge/skydive_bridge.py",
+    "test:server": "node --test server/*.test.js",
+    "check": "tsc --noEmit && npm run test:server && npm run build"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@fontsource-variable/geist": "^5.3.1",
+    "@fontsource-variable/geist-mono": "^5.3.1",
+    "express": "^5.3.0",
+    "lucide-react": "^1.94.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "concurrently": "^10.1.0",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
+  }
+}
